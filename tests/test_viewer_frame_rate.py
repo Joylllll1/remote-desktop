@@ -128,6 +128,58 @@ class FrameRateViewerTests(unittest.TestCase):
             window.ImageTk.PhotoImage.assert_called_once()
             photo.paste.assert_called_once_with(second)
 
+    def native_window(self):
+        window = fake_view(self.worker())
+        window.Image = Image
+        window.ImageTk = Mock()
+        window._native = Mock()
+        window._photo = window._rendered_size = None
+        window.canvas.winfo_width.return_value = 800
+        window.canvas.winfo_height.return_value = 600
+        window.canvas.winfo_x.return_value = 10
+        window.canvas.winfo_y.return_value = 20
+        window._frame = Image.new("RGB", (1920, 1080))
+        self.addCleanup(window._frame.close)
+        return window
+
+    def test_native_preserves_source_pixels_and_maps_input_to_canvas(self):
+        window = self.native_window()
+        window._render()
+        window._native.present.assert_called_once_with(window._frame, (10, 95, 800, 450))
+        self.assertEqual(window._image_rect, (0, 75, 800, 450))
+        window.ImageTk.PhotoImage.assert_not_called()
+        window._pause_input("等待新画面")
+        window._native.hide.assert_called_once()
+        self.assertIsNone(window._image_rect)
+        window._render()
+        self.assertEqual(window._native.present.call_count, 2)
+        window.canvas.itemconfigure.assert_any_call(window._message_item, state="hidden")
+
+    def test_native_failure_releases_layer_and_renders_same_frame_in_tk(self):
+        window = self.native_window()
+        native = window._native
+        native.present.side_effect = RuntimeError("display unavailable")
+        with patch.object(viewer, "_lifecycle"):
+            window._render()
+        native.close.assert_called_once()
+        self.assertIsNone(window._native)
+        window.ImageTk.PhotoImage.assert_called_once()
+        self.assertEqual(window._image_rect, (0, 75, 800, 450))
+        self.assertIs(window._rendered_frame, window._frame)
+
+    def test_native_refresh_skips_idle_redraw_and_still_stops_for_menus(self):
+        window = self.native_window()
+        window.root = Mock()
+        window._poll_updates = Mock(return_value=True)
+        window._poll()
+        window.root.after_idle.assert_not_called()
+        window.root.after.assert_called_once()
+        window._pause_for_menu()
+        window._poll()
+        window._poll_updates.assert_called_once()
+        window._resume_from_menu()
+        self.assertEqual(window.root.after.call_count, 2)
+
     def test_combobox_popdown_focus_keyerror_does_not_fail_display_or_motion(self):
         worker = self.worker()
         window = fake_view(worker)

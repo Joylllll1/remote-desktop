@@ -499,6 +499,9 @@ class _RecoveryWorker(threading.Thread):
 
 
 class _Viewer:
+    _last_status_at = None
+    _native = None
+    _try_native = False
     _menu_depth = 0
     _poll_idle_job = None
 
@@ -507,6 +510,7 @@ class _Viewer:
         self.Image = Image
         self.ImageTk = ImageTk
         self.root = tk.Tk()
+        self._try_native = sys.platform == "darwin"
         self._frame_timer = FrameTimer()
         self.root.title(title)
         width = min(1100, max(420, self.root.winfo_screenwidth() - 80))
@@ -710,7 +714,7 @@ class _Viewer:
         except Exception as cause:
             self._fail_display(cause)
         if not self._closed and not self._ended and self._menu_depth == 0:
-            if rendered:
+            if rendered and self._native is None:
                 # Defer arming the next timer until after Tk's idle canvas
                 # redraw finishes. Otherwise on macOS Tk 9, a redraw longer
                 # than `delay` makes the timer expire immediately inside
@@ -727,7 +731,10 @@ class _Viewer:
             return
         # Include rendering time in the period. Sleeping 20 ms after each
         # render would cap display below 50 fps even on a fast connection.
-        delay = max(1, _DISPLAY_POLL_MS - int((time.monotonic() - started) * 1000))
+        # A native layer needs no Tk canvas redraw. Sample the newest frame
+        # promptly without filling the event queue during native popup menus.
+        period = 2 if self._native is not None else _DISPLAY_POLL_MS
+        delay = max(1, period - int((time.monotonic() - started) * 1000))
         self._poll_job = self.root.after(delay, self._poll)
 
     def _fail_display(self, cause):
@@ -739,6 +746,7 @@ class _Viewer:
             self.close()
 
     def _pause_input(self, message):
+        self._last_status_at = None
         self._set_shortcut_enabled(False)
         self._clear_local_input()
         self._image_rect = None
@@ -749,6 +757,10 @@ class _Viewer:
             self._show_overlay("正在显示旧画面\n" + message)
 
     def _show_overlay(self, message):
+        if self._native is not None:
+            self._native.hide()
+            self._rendered_frame = None
+            message = message.removeprefix("正在显示旧画面\n")
         self.canvas.itemconfigure(self._message_item, state="normal", text=message)
         self.canvas.itemconfigure(self._message_background, state="normal")
         self._overlay_bounds()
@@ -845,9 +857,12 @@ class _Viewer:
         self._last_rendered_at = time.monotonic()
         self._stale = False
         if self._worker.frame_shown(epoch):
-            self._set_shortcut_enabled(True)
-            self._indicator.itemconfigure(self._dot, fill="#11645a")
-            self._update_status()
+            if self._last_status_at is None:
+                self._set_shortcut_enabled(True)
+                self._indicator.itemconfigure(self._dot, fill="#11645a")
+            if self._last_status_at is None or self._last_rendered_at - self._last_status_at >= 0.5:
+                self._last_status_at = self._last_rendered_at
+                self._update_status()
             if was_stale:
                 _lifecycle("画面已更新，已恢复控制。")
         else:
@@ -876,6 +891,34 @@ class _Viewer:
         except Exception as cause:
             self._fail_display(cause)
 
+    def _render_native(self, rect):
+        if self._try_native and self.root.winfo_viewable():
+            self._try_native = False
+            try:
+                from remotedesk.ui.mac_display import MacDisplay
+                self._native = MacDisplay(self.root)
+                _lifecycle("已启用 macOS 原生图层显示。")
+            except Exception as error:
+                _lifecycle(f"原生显示不可用，改用 Tk：{error}")
+        if self._native is None:
+            return False
+        left, top, width, height = rect
+        try:
+            self._native.present(self._frame, (self.canvas.winfo_x() + left,
+                                               self.canvas.winfo_y() + top, width, height))
+        except Exception as error:
+            self._native.close()
+            self._native = None
+            self._rendered_frame = None
+            _lifecycle(f"原生绘制失败，改用 Tk：{error}")
+            return False
+        if self._rendered_frame is None or self._photo is not None:
+            self.canvas.itemconfigure(self._image_item, state="hidden")
+            self.canvas.itemconfigure(self._message_item, state="hidden")
+            self.canvas.itemconfigure(self._message_background, state="hidden")
+            self._photo = None
+        return True
+
     def _render(self):
         if self._resize_job is not None:
             self.root.after_cancel(self._resize_job)
@@ -885,6 +928,11 @@ class _Viewer:
         width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
         scale = min(width / self._frame.width, height / self._frame.height)
         size = (max(1, int(self._frame.width * scale)), max(1, int(self._frame.height * scale)))
+        left, top = (width - size[0]) // 2, (height - size[1]) // 2
+        if self._render_native((left, top, *size)):
+            self._rendered_frame, self._rendered_size = self._frame, size
+            self._image_rect = (left, top, *size)
+            return
         if self._rendered_frame is not self._frame or self._rendered_size != size:
             resized = None
             if size == self._frame.size:
@@ -905,7 +953,6 @@ class _Viewer:
                 if resized is not None:
                     resized.close()
             self._rendered_frame, self._rendered_size = self._frame, size
-        left, top = (width - size[0]) // 2, (height - size[1]) // 2
         self.canvas.coords(self._image_item, left, top)
         self.canvas.itemconfigure(self._message_item, state="hidden")
         self.canvas.itemconfigure(self._message_background, state="hidden")
@@ -1079,6 +1126,9 @@ class _Viewer:
             return
         self._closed = True
         self._frame_timer.close()
+        if self._native is not None:
+            self._native.close()
+            self._native = None
         self._worker.cancel()
         try:
             self._clear_local_input()
