@@ -76,6 +76,9 @@ def _new_encoder(size, max_bitrate, frame_rate):
         'tune': 'zerolatency',
         'crf': '18',
         'x264-params': (
+            # A fast drag can shift text by dozens of pixels between captures.
+            # Reuse displaced blocks instead of spending the VBV budget on new glyphs.
+            'me=umh:merange=96:'
             'bframes=0:rc-lookahead=0:sync-lookahead=0:repeat-headers=1:'
             f'annexb=1:ref=1:keyint={gop}:min-keyint={gop}:scenecut=0:'
             f'vbv-maxrate={rate_kbps}:vbv-bufsize={max(1, rate_kbps // 4)}'
