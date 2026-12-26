@@ -7,13 +7,41 @@ No input listeners, background service or permission prompts are installed.
 
 from __future__ import annotations
 
+from collections import deque
 import ctypes
+from dataclasses import dataclass
 import io
 import logging
 import math
 import os
 import sys
+import threading
 import time
+
+from remotedesk.host.dxgi import (
+    DXGIAccessLostError,
+    DXGICapture,
+    DXGIError,
+    DXGIUnsupportedError,
+    capture_backend_preference,
+    enable_windows_dpi_awareness,
+)
+
+
+@dataclass
+class CapturedVideoFrame:
+    """One scaled 4:4:4 video frame plus separated capture/conversion timings."""
+
+    frame: object
+    width: int
+    height: int
+    fresh: bool
+    backend: str
+    tracks_freshness: bool
+    wait_s: float = 0.0
+    grab_s: float = 0.0
+    convert_s: float = 0.0
+    seed: bool = False
 
 
 def _cycle_macos_input_source():
@@ -199,8 +227,23 @@ class Desktop:
         "release": {"type"},
     }
 
+    _DXGI_RETRY_COOLDOWN = 5.0
+    _DXGI_INITIAL_TIMEOUT_MS = 80
+    _DXGI_FIRST_FRAME_TIMEOUT = 1.5
+    _DXGI_REBUILD_WINDOW = 2.0
+    _DXGI_MAX_REBUILDS_IN_WINDOW = 3
+
     def __init__(self):
+        self._open = False
         self._capture = None
+        self._dxgi = None
+        self._mss_factory = None
+        self._backend_preference = "auto"
+        self._capture_backend_name = "mss"
+        self._dxgi_disabled = False
+        self._dxgi_retry_after = None
+        self._dxgi_opened_at = None
+        self._dxgi_rebuilds = deque()
         self._image = None
         self._monitor = None
         self._mouse = None
@@ -211,7 +254,70 @@ class Desktop:
         self._held_keys = {}
         self._video_reformatter = None
         self._video_frame = None
+        self._image_raw = None  # (width, height, pixel_format, bytearray) for PyAV-free capture_image
+        self._has_dxgi_raw = False
+        self._cached_yuv_frame = None
+        self._cached_yuv_size = None
+        self._owner_thread = None
         self.reset_stream()
+
+    @property
+    def capture_backend(self):
+        return self._capture_backend_name
+
+    def _create_dxgi(self):
+        return DXGICapture()
+
+    @staticmethod
+    def _monitor_geometry(monitor):
+        geometry = {
+            name: int(monitor[name])
+            for name in ("left", "top", "width", "height")
+        }
+        if geometry["width"] < 1 or geometry["height"] < 1:
+            raise RuntimeError("The selected display has no usable area")
+        return geometry
+
+    def _invalidate_video_cache(self):
+        self._has_dxgi_raw = False
+        self._cached_yuv_frame = None
+        self._cached_yuv_size = None
+        self._image_raw = None
+
+    def _close_dxgi(self):
+        dxgi = self._dxgi
+        self._dxgi = None
+        if dxgi is not None:
+            try:
+                dxgi.close()
+            except Exception:
+                pass
+
+    def _close_mss(self):
+        capture = self._capture
+        self._capture = None
+        if capture is not None:
+            try:
+                capture.close()
+            except Exception:
+                pass
+
+    def _ensure_mss(self, *, refresh_monitor=False, recreate=False):
+        if recreate and self._mss_factory is not None:
+            self._close_mss()
+        if self._capture is None:
+            factory = self._mss_factory
+            if factory is None:
+                from mss import MSS
+                factory = MSS
+                self._mss_factory = factory
+            self._capture = factory()
+            refresh_monitor = True
+        if refresh_monitor:
+            monitor = getattr(self._capture, "primary_monitor", None)
+            if monitor is not None:
+                self._monitor = self._monitor_geometry(monitor)
+        return self._capture
 
     def reset_stream(self, *, minimum_width=800):
         self._minimum_level = next((i for i, (width, _) in enumerate(self._FRAME_PROFILES)
@@ -295,7 +401,7 @@ class Desktop:
             raise RuntimeError("被控端支持 Windows、macOS 和 Linux X11。")
 
     def __enter__(self):
-        if self._capture is not None:
+        if self._open or self._capture is not None or self._dxgi is not None:
             raise RuntimeError("Desktop is already open")
         self._preflight()
         try:
@@ -304,20 +410,59 @@ class Desktop:
         except ImportError as error:
             raise RuntimeError("Install mss>=10.2,<11, Pillow and pynput.") from error
         capture = None
+        dxgi_capture = None
         try:
-            # MSS establishes Windows DPI awareness before input controllers
-            # are created, so capture and pointer coordinates agree there.
-            capture = MSS()
-            monitor = capture.primary_monitor
-            geometry = {
-                name: int(monitor[name])
-                for name in ("left", "top", "width", "height")
-            }
-            if geometry["width"] < 1 or geometry["height"] < 1:
-                raise RuntimeError("The selected display has no usable area")
-            # Fail during startup if screen capture is unavailable. This
-            # preflight never presses a key or moves the user's pointer.
-            capture.grab(geometry)
+            self._owner_thread = threading.get_ident()
+            self._backend_preference = capture_backend_preference()
+            self._mss_factory = MSS
+            self._dxgi_disabled = sys.platform != "win32" or self._backend_preference == "mss"
+            self._dxgi_retry_after = None
+            self._dxgi_opened_at = None
+            self._dxgi_rebuilds.clear()
+            self._invalidate_video_cache()
+
+            if sys.platform == "win32":
+                # Establish Windows Per-Monitor DPI awareness before opening
+                # DXGI, MSS, or pynput so capture and pointer coordinates agree.
+                enable_windows_dpi_awareness()
+
+            if sys.platform == "win32" and self._backend_preference != "mss":
+                try:
+                    dxgi_capture = self._create_dxgi()
+                    geometry = self._monitor_geometry(dxgi_capture.monitor)
+                except Exception as dxgi_error:
+                    if dxgi_capture is not None:
+                        try:
+                            dxgi_capture.close()
+                        except Exception:
+                            pass
+                        dxgi_capture = None
+                    if self._backend_preference == "dxgi":
+                        raise
+                    self._dxgi_disabled = True
+                    print(f"DXGI 桌面复制不可用（{dxgi_error}），已自动回退到 MSS。", flush=True)
+                else:
+                    self._dxgi = dxgi_capture
+                    self._dxgi_opened_at = time.monotonic()
+                    self._capture_backend_name = "dxgi"
+                    print(
+                        f"采集后端：Windows DXGI 桌面复制（{geometry['width']}×{geometry['height']}）。",
+                        flush=True,
+                    )
+
+            if self._dxgi is None:
+                # MSS also establishes Windows DPI awareness before input controllers
+                # are created, so capture and pointer coordinates agree there.
+                capture = MSS()
+                geometry = self._monitor_geometry(capture.primary_monitor)
+                # Fail during startup if screen capture is unavailable. This
+                # preflight never presses a key or moves the user's pointer.
+                capture.grab(geometry)
+                self._capture = capture
+                self._capture_backend_name = "mss"
+                if sys.platform == "win32" and self._backend_preference == "mss":
+                    print("采集后端：MSS（已通过环境变量禁用 DXGI）。", flush=True)
+
             from pynput import keyboard, mouse
 
             self._mouse = mouse.Controller()
@@ -332,15 +477,24 @@ class Desktop:
             self._key_names = dict(keyboard.Key.__members__)
             self._image = Image
             self._monitor = geometry
-            self._capture = capture
+            self._open = True
             return self
         except BaseException as error:
+            if dxgi_capture is not None:
+                try:
+                    dxgi_capture.close()
+                except Exception:
+                    pass
             if capture is not None:
                 try:
                     capture.close()
                 except Exception:
                     pass
+            self._open = False
+            self._dxgi = self._capture = self._mss_factory = None
             self._mouse = self._keyboard = None
+            self._dxgi_opened_at = None
+            self._owner_thread = None
             if not isinstance(error, Exception):
                 raise
             raise RuntimeError(
@@ -350,14 +504,25 @@ class Desktop:
     def __exit__(self, exc_type, exc, traceback):
         errors = self._release_all()
         try:
+            if self._dxgi is not None:
+                self._dxgi.close()
+        except Exception as error:
+            errors.append(error)
+        try:
             if self._capture is not None:
                 self._capture.close()
         except Exception as error:
             errors.append(error)
         finally:
-            self._capture = self._monitor = self._image = None
+            self._open = False
+            self._dxgi = self._capture = self._mss_factory = self._monitor = self._image = None
             self._mouse = self._keyboard = None
             self._video_reformatter = self._video_frame = None
+            self._invalidate_video_cache()
+            self._dxgi_retry_after = None
+            self._dxgi_opened_at = None
+            self._dxgi_rebuilds.clear()
+            self._owner_thread = None
             self._held_buttons.clear()
             self._held_keys.clear()
         if errors:
@@ -367,39 +532,97 @@ class Desktop:
             logging.getLogger(__name__).warning("%s: %s", message, errors[0])
 
     def _require_open(self):
-        if self._capture is None:
+        # Use session lifetime (_open) so control-thread input stays alive while
+        # DXGI closes and rebuilds on the capture thread; also allow unit tests
+        # that inject _capture or _dxgi directly without __enter__.
+        if not self._open and self._capture is None and self._dxgi is None:
             raise RuntimeError("Use Desktop inside a with block")
+
+    def _require_capture_thread(self):
+        self._require_open()
+        if self._owner_thread is not None and threading.get_ident() != self._owner_thread:
+            raise RuntimeError("Desktop capture must stay on its owning thread")
 
     @property
     def has_held_input(self):
         return bool(self._held_keys or self._held_buttons)
 
-    def _grab(self, max_width):
-        self._require_open()
+    def _validate_max_width(self, max_width):
+        self._require_capture_thread()
         if type(max_width) is not int or not 1 <= max_width <= self.MAX_CAPTURE_SIDE:
             raise ValueError("Capture width must be an integer from 1 to 3840")
-        try:
-            shot = self._capture.grab(self._monitor)
-        except Exception as error:
-            raise RuntimeError("无法截取桌面。" + self._platform_hint()) from error
-        width, height = shot.size
+
+    def _target_size(self, width, height, max_width):
         scale = min(1, max_width / width, self.MAX_CAPTURE_SIDE / height,
                     math.sqrt(self.MAX_CAPTURE_PIXELS / (width * height)))
-        return shot, (max(1, int(width * scale)), max(1, int(height * scale)))
+        return (max(1, int(width * scale)), max(1, int(height * scale)))
 
-    def capture_video_frame(self, max_width):
-        """Convert MSS pixels directly into the encoder's scaled 4:4:4 format."""
+    def _grab_mss(self, max_width):
+        self._validate_max_width(max_width)
+        capture = self._ensure_mss(refresh_monitor=False)
+        t0 = time.monotonic()
+        try:
+            shot = capture.grab(self._monitor)
+        except Exception as first_error:
+            # MSS 10.2 caches monitors per instance; rebuild MSS to observe a
+            # display mode change when a factory is available.
+            try:
+                if self._mss_factory is not None:
+                    capture = self._ensure_mss(refresh_monitor=True, recreate=True)
+                else:
+                    monitor = getattr(capture, "primary_monitor", None)
+                    if monitor is None:
+                        raise first_error
+                    self._monitor = self._monitor_geometry(monitor)
+                shot = capture.grab(self._monitor)
+            except Exception as retry_error:
+                raise RuntimeError("无法截取桌面。" + self._platform_hint()) from retry_error
+        grab_s = max(0.0, time.monotonic() - t0)
+        width, height = shot.size
+        return shot, self._target_size(width, height, max_width), grab_s
+
+    def _grab(self, max_width):
+        shot, size, _ = self._grab_mss(max_width)
+        return shot, size
+
+    def _ensure_raw_video_frame(self, width, height, pixel_format):
         import av
+
+        frame = self._video_frame
+        if (frame is None or frame.width != width or frame.height != height
+                or frame.format.name != pixel_format):
+            frame = av.VideoFrame(width, height, pixel_format)
+            self._video_frame = frame
+        return frame
+
+    def _reformat_raw_to_yuv(self, size):
         from av.video.reformatter import VideoReformatter
 
-        shot, size = self._grab(max_width)
-        width, height = shot.size
-        frame = self._video_frame
-        if frame is None or frame.width != width or frame.height != height:
-            frame = av.VideoFrame(width, height, "bgr0")
-            self._video_frame = frame
         if self._video_reformatter is None:
             self._video_reformatter = VideoReformatter()
+        yuv = self._video_reformatter.reformat(
+            self._video_frame, width=size[0], height=size[1], format="yuv444p", interpolation="BILINEAR",
+        )
+        self._cached_yuv_frame = yuv
+        self._cached_yuv_size = size
+        return yuv
+
+    def _copy_dxgi_pixels(self, p_data, row_pitch, width, height, pixel_format):
+        frame = self._ensure_raw_video_frame(width, height, pixel_format)
+        plane = frame.planes[0]
+        stride = width * 4
+        dst_ptr = plane.buffer_ptr
+        dst_pitch = plane.line_size
+        if row_pitch == dst_pitch:
+            ctypes.memmove(dst_ptr, p_data, (height - 1) * dst_pitch + stride)
+        else:
+            for row in range(height):
+                ctypes.memmove(dst_ptr + row * dst_pitch, p_data + row * row_pitch, stride)
+        self._has_dxgi_raw = True
+
+    def _copy_shot_to_raw_frame(self, shot):
+        width, height = shot.size
+        frame = self._ensure_raw_video_frame(width, height, "bgr0")
         plane = frame.planes[0]
         stride = width * 4
         if plane.line_size == stride:
@@ -410,18 +633,335 @@ class Desktop:
             for row in range(height):
                 offset = row * plane.line_size
                 target[offset:offset + stride] = source[row * stride:(row + 1) * stride]
-        return self._video_reformatter.reformat(
-            frame, width=size[0], height=size[1], format="yuv444p", interpolation="BILINEAR",
+        self._has_dxgi_raw = True
+
+    def _copy_dxgi_to_image_buf(self, p_data, row_pitch, width, height, pixel_format):
+        stride = width * 4
+        size = stride * height
+        cached = self._image_raw
+        if cached is not None and cached[:3] == (width, height, pixel_format) and len(cached[3]) == size:
+            buf = cached[3]
+        else:
+            buf = bytearray(size)
+            self._image_raw = (width, height, pixel_format, buf)
+        dst = (ctypes.c_char * size).from_buffer(buf)
+        dst_ptr = ctypes.addressof(dst)
+        if row_pitch == stride:
+            ctypes.memmove(dst_ptr, p_data, size)
+        else:
+            for row in range(height):
+                ctypes.memmove(dst_ptr + row * stride, p_data + row * row_pitch, stride)
+
+    def _fallback_to_mss(self, error, *, permanent=False, reason=None):
+        self._invalidate_video_cache()
+        self._close_dxgi()
+        self._dxgi_opened_at = None
+        if self._backend_preference == "dxgi":
+            raise RuntimeError(f"无法截取桌面（DXGI）：{error}。" + self._platform_hint()) from error
+        if permanent:
+            self._dxgi_disabled = True
+            self._dxgi_retry_after = None
+            message = reason or f"DXGI 桌面复制不再兼容当前显示模式（{error}），已自动回退到 MSS。"
+        else:
+            self._dxgi_retry_after = time.monotonic() + self._DXGI_RETRY_COOLDOWN
+            message = reason or f"DXGI 桌面复制暂时不可用（{error}），已自动回退到 MSS。"
+        # Recreate MSS so MSS 10.2 refreshes cached monitor geometry after mode changes.
+        self._ensure_mss(refresh_monitor=True, recreate=True)
+        self._capture_backend_name = "mss"
+        print(message, flush=True)
+        return False
+
+    def _recover_or_fallback_dxgi(self, error):
+        self._invalidate_video_cache()
+        self._close_dxgi()
+        self._dxgi_opened_at = None
+        if isinstance(error, DXGIAccessLostError):
+            now = time.monotonic()
+            while self._dxgi_rebuilds and now - self._dxgi_rebuilds[0] > self._DXGI_REBUILD_WINDOW:
+                self._dxgi_rebuilds.popleft()
+            if len(self._dxgi_rebuilds) >= self._DXGI_MAX_REBUILDS_IN_WINDOW:
+                return self._fallback_to_mss(
+                    error,
+                    permanent=False,
+                    reason=f"DXGI 桌面复制短时间内连续重建过多（{error}），已自动回退到 MSS。",
+                )
+            self._dxgi_rebuilds.append(now)
+            last_error = error
+            for attempt in range(2):
+                if attempt > 0:
+                    time.sleep(0.05)
+                rebuilt = None
+                try:
+                    rebuilt = self._create_dxgi()
+                    geometry = self._monitor_geometry(rebuilt.monitor)
+                except DXGIAccessLostError as retry_error:
+                    if rebuilt is not None:
+                        rebuilt.close()
+                    last_error = retry_error
+                    continue
+                except Exception as retry_error:
+                    if rebuilt is not None:
+                        rebuilt.close()
+                    last_error = retry_error
+                    break
+                else:
+                    self._dxgi = rebuilt
+                    self._dxgi_opened_at = time.monotonic()
+                    self._monitor = geometry
+                    self._capture_backend_name = "dxgi"
+                    self._dxgi_retry_after = None
+                    print(
+                        f"采集后端：显示模式已变更，已重建 DXGI 桌面复制（{geometry['width']}×{geometry['height']}）。",
+                        flush=True,
+                    )
+                    return True
+            error = last_error
+
+        return self._fallback_to_mss(error, permanent=isinstance(error, DXGIUnsupportedError))
+
+    def _maybe_restore_dxgi(self):
+        if (self._dxgi is not None or self._dxgi_disabled
+                or self._dxgi_retry_after is None or time.monotonic() < self._dxgi_retry_after):
+            return
+        rebuilt = None
+        try:
+            rebuilt = self._create_dxgi()
+            geometry = self._monitor_geometry(rebuilt.monitor)
+        except DXGIUnsupportedError:
+            if rebuilt is not None:
+                rebuilt.close()
+            self._dxgi_disabled = True
+            self._dxgi_retry_after = None
+        except Exception:
+            if rebuilt is not None:
+                rebuilt.close()
+            self._dxgi_retry_after = time.monotonic() + self._DXGI_RETRY_COOLDOWN
+        else:
+            self._dxgi = rebuilt
+            self._dxgi_opened_at = time.monotonic()
+            self._monitor = geometry
+            self._capture_backend_name = "dxgi"
+            self._dxgi_retry_after = None
+            self._invalidate_video_cache()
+            print(
+                f"采集后端：已恢复 Windows DXGI 桌面复制（{geometry['width']}×{geometry['height']}）。",
+                flush=True,
+            )
+
+    def _capture_video_mss(self, max_width, *, backend_label="mss", tracks_freshness=False, wait_s=0.0, seed=False):
+        shot, size, grab_s = self._grab_mss(max_width)
+        t0 = time.monotonic()
+        self._copy_shot_to_raw_frame(shot)
+        yuv = self._reformat_raw_to_yuv(size)
+        convert_s = max(0.0, time.monotonic() - t0)
+        return CapturedVideoFrame(
+            frame=yuv,
+            width=size[0],
+            height=size[1],
+            fresh=True,
+            backend=backend_label,
+            tracks_freshness=tracks_freshness,
+            wait_s=wait_s,
+            grab_s=grab_s,
+            convert_s=convert_s,
+            seed=seed,
         )
 
+    def _dxgi_first_frame_timed_out(self):
+        if self._dxgi_opened_at is None:
+            self._dxgi_opened_at = time.monotonic()
+            return False
+        return (time.monotonic() - self._dxgi_opened_at) >= self._DXGI_FIRST_FRAME_TIMEOUT
+
+    def capture_video(self, max_width, *, timeout_ms=16, allow_repeat=True):
+        """Capture one scaled 4:4:4 video frame with split capture/convert timing.
+
+        On DXGI, returns ``None`` when the desktop did not change within
+        ``timeout_ms`` and ``allow_repeat`` is False; returns a cached heartbeat
+        frame with ``fresh=False`` when ``allow_repeat`` is True.
+        """
+        self._validate_max_width(max_width)
+        self._maybe_restore_dxgi()
+
+        if self._dxgi is not None:
+            effective_timeout = timeout_ms
+            if not self._has_dxgi_raw:
+                effective_timeout = max(timeout_ms, self._DXGI_INITIAL_TIMEOUT_MS)
+            result = None
+            for attempt in range(2):
+                try:
+                    result = self._dxgi.acquire_into(self._copy_dxgi_pixels, timeout_ms=effective_timeout)
+                except DXGIError as error:
+                    if attempt == 0 and self._recover_or_fallback_dxgi(error):
+                        effective_timeout = max(timeout_ms, self._DXGI_INITIAL_TIMEOUT_MS)
+                        continue
+                    if attempt > 0:
+                        self._fallback_to_mss(
+                            error,
+                            permanent=isinstance(error, DXGIUnsupportedError),
+                            reason=f"DXGI 桌面复制连续失败（{error}），已自动回退到 MSS。",
+                        )
+                    return self._capture_video_mss(max_width)
+                break
+
+            if result.monitor is not None:
+                self._monitor = dict(result.monitor)
+
+            if result.fresh:
+                size = self._target_size(result.width, result.height, max_width)
+                t0 = time.monotonic()
+                yuv = self._reformat_raw_to_yuv(size)
+                reformat_s = max(0.0, time.monotonic() - t0)
+                return CapturedVideoFrame(
+                    frame=yuv,
+                    width=size[0],
+                    height=size[1],
+                    fresh=True,
+                    backend="dxgi",
+                    tracks_freshness=True,
+                    wait_s=result.wait_s,
+                    grab_s=result.grab_s,
+                    convert_s=result.copy_s + reformat_s,
+                )
+
+            # Desktop was static during timeout_ms.
+            if not allow_repeat:
+                if not self._has_dxgi_raw and self._backend_preference == "dxgi" and self._dxgi_first_frame_timed_out():
+                    raise RuntimeError(
+                        "无法截取桌面（纯 DXGI 模式下静止桌面等待首帧超时，可移动画面或改用 auto/mss 后端）。"
+                    )
+                return None
+
+            if self._has_dxgi_raw and self._video_frame is not None:
+                size = self._target_size(self._video_frame.width, self._video_frame.height, max_width)
+                if self._cached_yuv_frame is not None and self._cached_yuv_size == size:
+                    return CapturedVideoFrame(
+                        frame=self._cached_yuv_frame,
+                        width=size[0],
+                        height=size[1],
+                        fresh=False,
+                        backend="dxgi",
+                        tracks_freshness=True,
+                        wait_s=result.wait_s,
+                        grab_s=0.0,
+                        convert_s=0.0,
+                    )
+                t0 = time.monotonic()
+                yuv = self._reformat_raw_to_yuv(size)
+                convert_s = max(0.0, time.monotonic() - t0)
+                return CapturedVideoFrame(
+                    frame=yuv,
+                    width=size[0],
+                    height=size[1],
+                    fresh=False,
+                    backend="dxgi",
+                    tracks_freshness=True,
+                    wait_s=result.wait_s,
+                    grab_s=0.0,
+                    convert_s=convert_s,
+                )
+
+            # First frame on an already-static desktop: in auto mode, seed once
+            # via MSS (explicitly marked seed=True) so we never send a black frame
+            # while keeping DXGI active for updates. In forced dxgi mode, fail
+            # cleanly once the first-frame deadline elapses instead of silently
+            # switching to MSS or waiting forever.
+            if self._backend_preference != "dxgi":
+                return self._capture_video_mss(
+                    max_width, backend_label="dxgi", tracks_freshness=True, wait_s=result.wait_s, seed=True
+                )
+            if self._dxgi_first_frame_timed_out():
+                raise RuntimeError(
+                    "无法截取桌面（纯 DXGI 模式下静止桌面等待首帧超时，可移动画面或改用 auto/mss 后端）。"
+                )
+            return None
+
+        return self._capture_video_mss(max_width)
+
+    def capture_video_frame(self, max_width):
+        """Convert captured pixels directly into the encoder's scaled 4:4:4 format."""
+        while True:
+            captured = self.capture_video(max_width, timeout_ms=self._DXGI_INITIAL_TIMEOUT_MS, allow_repeat=True)
+            if captured is not None:
+                return captured.frame
+
+    def _image_from_raw(self, raw_tuple, max_width):
+        width, height, pixel_format, buf = raw_tuple
+        size = self._target_size(width, height, max_width)
+        image_mod = self._image
+        if image_mod is None:
+            from PIL import Image as image_mod
+        decoder_mode = "BGRX" if pixel_format == "bgr0" else "RGBX"
+        image = None
+        try:
+            image = image_mod.frombytes("RGB", (width, height), bytes(buf), "raw", decoder_mode)
+            if image.size != size:
+                image.thumbnail(size, image_mod.Resampling.BILINEAR)
+            return image
+        except Exception as error:
+            if image is not None:
+                image.close()
+            raise RuntimeError("无法截取桌面。" + self._platform_hint()) from error
+
     def capture_image(self, max_width=1920):
-        """Return an owned RGB image; explicit sizing never changes input coordinates."""
+        """Return an owned RGB image without importing PyAV; never changes input coordinates."""
+        self._validate_max_width(max_width)
+        self._maybe_restore_dxgi()
+        if self._dxgi is not None:
+            while True:
+                effective_timeout = self._DXGI_INITIAL_TIMEOUT_MS
+                result = None
+                for attempt in range(2):
+                    try:
+                        result = self._dxgi.acquire_into(self._copy_dxgi_to_image_buf, timeout_ms=effective_timeout)
+                    except DXGIError as error:
+                        if attempt == 0 and self._recover_or_fallback_dxgi(error):
+                            continue
+                        if attempt > 0:
+                            self._fallback_to_mss(
+                                error,
+                                permanent=isinstance(error, DXGIUnsupportedError),
+                                reason=f"DXGI 桌面复制连续失败（{error}），已自动回退到 MSS。",
+                            )
+                        result = None
+                        break
+                    break
+                if self._dxgi is None:
+                    break
+                if result is not None and result.monitor is not None:
+                    self._monitor = dict(result.monitor)
+                if self._image_raw is not None:
+                    return self._image_from_raw(self._image_raw, max_width)
+                if self._backend_preference != "dxgi":
+                    # Static initial desktop in auto mode: seed from MSS while keeping DXGI active.
+                    shot, size = self._grab(max_width)
+                    self._image_raw = (shot.size[0], shot.size[1], "bgr0", bytearray(shot.bgra))
+                    image = None
+                    try:
+                        image_mod = self._image
+                        if image_mod is None:
+                            from PIL import Image as image_mod
+                        image = image_mod.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+                        if image.size != size:
+                            image.thumbnail(size, image_mod.Resampling.BILINEAR)
+                        return image
+                    except Exception as error:
+                        if image is not None:
+                            image.close()
+                        raise RuntimeError("无法截取桌面。" + self._platform_hint()) from error
+                if self._dxgi_first_frame_timed_out():
+                    raise RuntimeError(
+                        "无法截取桌面（纯 DXGI 模式下静止桌面等待首帧超时，可移动画面或改用 auto/mss 后端）。"
+                    )
         shot, size = self._grab(max_width)
         image = None
         try:
-            image = self._image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+            image_mod = self._image
+            if image_mod is None:
+                from PIL import Image as image_mod
+            image = image_mod.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
             if image.size != size:
-                image.thumbnail(size, self._image.Resampling.BILINEAR)
+                image.thumbnail(size, image_mod.Resampling.BILINEAR)
             return image
         except Exception as error:
             if image is not None:
@@ -449,9 +989,10 @@ class Desktop:
             if type(value) not in (int, float) or not 0 <= value <= 1:
                 raise ValueError("x and y must be finite numbers from 0 to 1")
             values.append(value)
+        monitor = self._monitor
         return (
-            self._monitor["left"] + round(values[0] * (self._monitor["width"] - 1)),
-            self._monitor["top"] + round(values[1] * (self._monitor["height"] - 1)),
+            monitor["left"] + round(values[0] * (monitor["width"] - 1)),
+            monitor["top"] + round(values[1] * (monitor["height"] - 1)),
         )
 
     def _decode(self, events):

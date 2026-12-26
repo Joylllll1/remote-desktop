@@ -39,6 +39,8 @@ Windows 和 macOS 包含 Python 和 Tk。Linux 由包管理器安装所需的系
 2. **随身 Mac**：打开「连接设备」，选中家里的电脑，点击「连接」。新窗口会显示对方的主屏幕，点进画面即可操作键鼠。
 3. 临时离开时，在 Mac 上点「断开连接」，稍后可以再连。想结束本次共享，在家里的电脑上点「停止共享」。
 
+**Windows 预发布版 [v0.1.9](https://github.com/Joylllll1/remote-desktop/releases/tag/v0.1.9)** 优先使用 DXGI 采集，支持采集和编码并行。Mac 控制端可继续使用 v0.1.8。已安装 Windows v0.1.8 的用户可先下载 [免安装测速包](https://github.com/Joylllll1/remote-desktop/releases/download/v0.1.9/dxgi-portable-check.zip)，完整解压后运行 `run_dxgi_check.cmd`。Windows 实机性能仍待验证。
+
 **预发布版 [v0.1.8](https://github.com/Joylllll1/remote-desktop/releases/tag/v0.1.8)** 改善 Mac 查看器的显示帧率和快速拖动窗口时的文字清晰度。使用 Mac 控制 Windows 或 Linux 时，请同时更新控制端和共享端。详见[合成测试结果](docs/transport.md)。
 
 **正式版：[v0.1.7](https://github.com/Joylllll1/remote-desktop/releases/tag/v0.1.7)。** 提供 Windows、Apple 芯片 Mac 和 Linux（amd64）安装包，包含高延迟链路优化、下拉框崩溃修复、Mac 触控板右键修复（Tk 9）、Mac 远程快捷键和拖动画质改进。两端更新后使用协议 v6，以 H.264 4:4:4 传输桌面，可选择最高 30 或 60 帧/秒（默认 60）。Apple 芯片版要求 macOS 14+。新版查看器仍可连接旧共享端，使用其原有传输模式；旧查看器无法连接 v6 共享端，因此请先更新控制端，再更新共享端。

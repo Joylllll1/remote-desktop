@@ -6,14 +6,17 @@ direction cannot change the other's timeout. Capture stays in its owning
 thread; the independent control reader owns input injection and its lease.
 """
 
+from collections import deque
+from contextlib import suppress
+from dataclasses import dataclass
 import json
+import math
+import os
 import select
 import socket
 import struct
 import threading
 import time
-from collections import deque
-from contextlib import suppress
 
 from remotedesk.network.session import MAX_FRAME, MAX_INPUT, check_events
 from remotedesk.network.timing import FrameTimer
@@ -40,13 +43,152 @@ MAX_IN_FLIGHT_FRAMES_60 = 4
 MAX_IN_FLIGHT_FRAMES_60_HIGH_RTT = 8
 MAX_IN_FLIGHT_BYTES = 512 * 1024
 FRAME_INTERVAL = 0.1
+# Keep static DXGI desktops below the viewer's 2 s staleness / input-freshness
+# threshold without inflating real new-frame FPS.
+STATIC_HEARTBEAT_INTERVAL = 0.5
+DXGI_WAIT_SLICE_MS = 16
 FRAME_HEADER = struct.Struct("!QH")  # sequence, requested resolution profile
+
+
+@dataclass
+class _PendingVideoFrame:
+    captured: object
+    width: int
+    frame_rate: int
+    started_at: float
+    wait_s: float
+    config_gen: int
+    submit_gen: int
+
+
+def _pace_capture_anchor(capture_started, wait_s, capture_finished):
+    """Anchor capture pacing to when the frame became available, not grab/convert end."""
+    return min(capture_finished, capture_started + max(0.0, wait_s))
+
+
+def _dxgi_slice_timeout_ms(now, last_sent_at, need_heartbeat):
+    if need_heartbeat:
+        return 0 if last_sent_at is not None else DXGI_WAIT_SLICE_MS
+    if last_sent_at is None:
+        return DXGI_WAIT_SLICE_MS
+    remaining_s = STATIC_HEARTBEAT_INTERVAL - (now - last_sent_at)
+    if remaining_s <= 0:
+        return DXGI_WAIT_SLICE_MS
+    return min(DXGI_WAIT_SLICE_MS, max(1, math.ceil(remaining_s * 1000.0)))
+
+
+class _StreamStats:
+    """Track 5-second separated timing and real-vs-repeat frame counters."""
+
+    def __init__(self, now=None):
+        self.reset(time.monotonic() if now is None else now)
+
+    def reset(self, now):
+        self.report_at = now
+        self.sent_frames = 0
+        self.new_frames = 0
+        self.seed_frames = 0
+        self.repeat_frames = 0
+        self.dropped_unencoded = 0
+        self.sent_bytes = 0
+        self.grab_s = 0.0
+        self.convert_s = 0.0
+        self.encode_s = 0.0
+        self.send_s = 0.0
+        self.wait_s = 0.0
+        self.backend = ""
+        self.tracks_freshness = False
+
+    def add_wait(self, wait_s):
+        if wait_s > 0:
+            self.wait_s += wait_s
+
+    def add_dropped_unencoded(self, wait_s=0.0):
+        self.dropped_unencoded += 1
+        if wait_s > 0:
+            self.wait_s += wait_s
+
+    def record_frame(self, *, now, payload_bytes, fresh, backend, tracks_freshness,
+                     grab_s, convert_s, encode_s, send_s, wait_s, seed=False):
+        self.sent_frames += 1
+        if fresh:
+            self.new_frames += 1
+            if seed:
+                self.seed_frames += 1
+        else:
+            self.repeat_frames += 1
+        self.sent_bytes += payload_bytes
+        if not seed:
+            self.grab_s += max(0.0, grab_s)
+            self.convert_s += max(0.0, convert_s)
+        self.encode_s += max(0.0, encode_s)
+        self.send_s += max(0.0, send_s)
+        self.wait_s += max(0.0, wait_s)
+        if backend:
+            self.backend = backend
+        self.tracks_freshness = self.tracks_freshness or bool(tracks_freshness)
+        elapsed = now - self.report_at
+        if elapsed < 5.0 or self.sent_frames <= 0:
+            return None
+        line = self.format_line(elapsed)
+        self.reset(now)
+        return line
+
+    def format_line(self, elapsed):
+        sent_fps = self.sent_frames / elapsed
+        new_fps = self.new_frames / elapsed
+        mbps = self.sent_bytes * 8 / elapsed / 1_000_000
+        if self.tracks_freshness:
+            timed_new = self.new_frames - self.seed_frames
+            grab_ms = (self.grab_s * 1000 / timed_new) if timed_new > 0 else 0.0
+            convert_ms = (self.convert_s * 1000 / timed_new) if timed_new > 0 else 0.0
+        else:
+            grab_ms = self.grab_s * 1000 / self.sent_frames
+            convert_ms = self.convert_s * 1000 / self.sent_frames
+        encode_ms = self.encode_s * 1000 / self.sent_frames
+        send_ms = self.send_s * 1000 / self.sent_frames
+        wait_ms = self.wait_s * 1000 / self.sent_frames
+        notes = []
+        if self.seed_frames:
+            notes.append(f"首帧种子 {self.seed_frames}")
+        if self.dropped_unencoded:
+            notes.append(f"覆盖未编码 {self.dropped_unencoded}")
+        suffix = ("，" + "，".join(notes)) if notes else ""
+        label = self.backend.upper() if self.backend else "默认"
+        if self.tracks_freshness:
+            return (
+                "画面统计（%s）：新画面 %.1f 帧/秒（总发送 %.1f，重复 %d%s），%.2f Mbps，"
+                "截屏 %.1f ms，复制缩放色转 %.1f ms，编码 %.1f ms，发送 %.1f ms，等待 %.1f ms。"
+                % (
+                    label, new_fps, sent_fps, self.repeat_frames, suffix, mbps,
+                    grab_ms, convert_ms, encode_ms, send_ms, wait_ms,
+                )
+            )
+        extra = f"（覆盖未编码 {self.dropped_unencoded}）" if self.dropped_unencoded else ""
+        return (
+            "画面统计（%s）：发送 %.1f 帧/秒%s，%.2f Mbps，"
+            "截屏 %.1f ms，复制缩放色转 %.1f ms，编码 %.1f ms，发送 %.1f ms，等待 %.1f ms。"
+            % (
+                label, sent_fps, extra, mbps,
+                grab_ms, convert_ms, encode_ms, send_ms, wait_ms,
+            )
+        )
+
+
+def _pipeline_enabled(desktop, pipeline):
+    if pipeline is not None:
+        return bool(pipeline)
+    env = os.environ.get("REMOTEDESK_PIPELINE", "1").strip().lower()
+    if env in ("0", "false", "no", "off"):
+        return False
+    return callable(getattr(desktop, "capture_video", None))
 
 
 def _next_capture_deadline(previous, started, interval):
     # Keep normal timer overshoot from accumulating into a lower frame rate.
-    # After real backpressure, reset instead of bursting to catch up old slots.
-    if previous <= 0 or started - previous >= interval:
+    # After real backpressure, or after an early immediate capture (hot switch /
+    # resend before previous), re-anchor instead of stacking intervals into the future.
+    if previous <= 0 or started < previous or started - previous >= interval:
         return started + interval
     return previous + interval
 
@@ -288,7 +430,7 @@ class StreamClient:
                 self._video_decoder = None
 
 
-def serve_stream(conn, desktop, *, version=4):
+def serve_stream(conn, desktop, *, version=4, pipeline=None):
     """Serve one authorized client. The caller owns Desktop's lifetime."""
     if version >= 3 and not callable(getattr(desktop, "capture_image", None)):
         raise RuntimeError("共享端缺少新版屏幕采集组件，请重新安装完整版本。")
@@ -312,6 +454,13 @@ def serve_stream(conn, desktop, *, version=4):
     last_sequence = last_ack = 0
     drain_window = False
     rate_control = VideoRateControl()
+    config_gen = 0
+    submitted_config_gen = -1
+    submit_gen = 0
+    resend_target_gen = 0
+    last_sent_at = None
+    last_sent_submit_gen = 0
+    last_sent_config_gen = -1
 
     def release_if_expired(now):
         if now - last_command >= INPUT_LEASE and desktop.has_held_input:
@@ -319,7 +468,7 @@ def serve_stream(conn, desktop, *, version=4):
             print("控制心跳延迟，已释放按键和鼠标；继续等待连接恢复。", flush=True)
 
     def controls():
-        nonlocal last_command, requested_width, streaming, outstanding_bytes, last_ack, requested_codec, requested_frame_rate
+        nonlocal last_command, requested_width, streaming, outstanding_bytes, last_ack, requested_codec, requested_frame_rate, config_gen
         try:
             while not stopped.is_set():
                 raw = read_packet(conn, MAX_INPUT, idle=CONTROL_IDLE, total=CONTROL_IDLE,
@@ -359,10 +508,12 @@ def serve_stream(conn, desktop, *, version=4):
                             if video:
                                 rate_control.acknowledge(last_command - sent_at, last_command)
                     if version >= 4:
-                        if "width" in command:
+                        if "width" in command and requested_width != width:
                             requested_width = width
-                        if "fps" in command:
+                            config_gen += 1
+                        if "fps" in command and requested_frame_rate != command["fps"]:
                             requested_frame_rate = command["fps"]
+                            config_gen += 1
                         streaming = streaming or command["frame"]
                         request_lock.notify_all()
                     elif command["frame"]:
@@ -393,44 +544,357 @@ def serve_stream(conn, desktop, *, version=4):
     next_capture = 0.0
     codec_selected = False
     video = False
-    report_at = time.monotonic()
-    report_frames = report_bytes = 0
-    report_capture = report_send = 0.0
-    report_encode = 0.0
+    stats = _StreamStats()
     applied_bitrate = rate_control.bitrate
+    encoder_thread = None
+    encoder_failures = []
+    capture_failed = False
+
     def _frame_limit():
         if video and requested_frame_rate == 60:
             return rate_control.frame_window(MAX_IN_FLIGHT_FRAMES_60, MAX_IN_FLIGHT_FRAMES_60_HIGH_RTT, 60)
         return MAX_IN_FLIGHT_FRAMES
 
+    def _capture_video_candidate(width, *, timeout_ms, allow_repeat):
+        if callable(getattr(desktop, "capture_video", None)):
+            return desktop.capture_video(max_width=width, timeout_ms=timeout_ms, allow_repeat=allow_repeat)
+        t0 = time.monotonic()
+        if callable(getattr(desktop, "capture_video_frame", None)):
+            frame = desktop.capture_video_frame(max_width=width)
+            is_image = False
+        else:
+            frame = desktop.capture_image(max_width=width)
+            is_image = True
+        elapsed = max(0.0, time.monotonic() - t0)
+        from remotedesk.host.desktop import CapturedVideoFrame
+        return CapturedVideoFrame(
+            frame=frame,
+            width=frame.width,
+            height=frame.height,
+            fresh=True,
+            backend=getattr(desktop, "capture_backend", "") or ("mss" if not is_image else "image"),
+            tracks_freshness=False,
+            wait_s=0.0,
+            grab_s=elapsed,
+            convert_s=0.0,
+        )
+
+    def _run_video_pipeline():
+        nonlocal phase, next_capture, last_sent_at, last_sent_submit_gen, last_sent_config_gen
+        nonlocal last_sequence, outstanding_bytes, drain_window, applied_bitrate, encoder_thread
+        nonlocal submit_gen, submitted_config_gen, resend_target_gen, capture_failed
+        pending_slot = None
+        encoder_busy = False
+        encoder_sending = False
+        capture_done = False
+
+        def _close_unencoded(item):
+            frame_obj = item.captured.frame
+            if hasattr(frame_obj, "close") and not hasattr(frame_obj, "planes"):
+                with suppress(Exception):
+                    frame_obj.close()
+
+        def _encode_send_worker():
+            nonlocal pending_slot, encoder_busy, encoder_sending
+            nonlocal last_sequence, outstanding_bytes, drain_window, applied_bitrate
+            nonlocal last_sent_at, last_sent_submit_gen, last_sent_config_gen, resend_target_gen
+            worker_phase = "等待编码画面"
+            try:
+                while True:
+                    with request_lock:
+                        while not stopped.is_set() and not capture_done and pending_slot is None:
+                            request_lock.wait(0.2)
+                        if stopped.is_set() or (capture_done and pending_slot is None):
+                            break
+                        item = pending_slot
+                        pending_slot = None
+                        encoder_busy = True
+                        frame_limit = _frame_limit()
+                        if not outstanding:
+                            drain_window = False
+                        can_admit = (
+                            len(outstanding) < frame_limit
+                            and outstanding_bytes < MAX_IN_FLIGHT_BYTES
+                            and (not drain_window or not outstanding)
+                        )
+                        bitrate = rate_control.bitrate
+                        target_rate = requested_frame_rate
+                        request_lock.notify_all()
+
+                    if not can_admit:
+                        _close_unencoded(item)
+                        with request_lock:
+                            # Require at least one newer submission once credit frees,
+                            # without polling or polluting the H.264 reference chain.
+                            resend_target_gen = max(resend_target_gen, item.submit_gen + 1)
+                            encoder_busy = False
+                            request_lock.notify_all()
+                        continue
+
+                    try:
+                        encoder.set_frame_rate(target_rate)
+                        encoder.set_bitrate(bitrate)
+                        if bitrate != applied_bitrate:
+                            print("根据画面接收耗时调整视频码率上限：%.1f Mbps。" %
+                                  (bitrate / 1_000_000), flush=True)
+                            applied_bitrate = bitrate
+
+                        worker_phase = "编码桌面画面"
+                        encode_started = time.monotonic()
+                        frame_obj = item.captured.frame
+                        if hasattr(frame_obj, "planes"):
+                            payload = encoder.encode_frame(frame_obj)
+                        else:
+                            payload = encoder.encode(frame_obj)
+                        encoded_at = time.monotonic()
+                        encode_s = max(0.0, encoded_at - encode_started)
+                    finally:
+                        _close_unencoded(item)
+
+                    wire_size = 4 + FRAME_HEADER.size + len(payload)
+                    with request_lock:
+                        frame_limit = _frame_limit()
+                        if stopped.is_set():
+                            sequence = None
+                        elif len(outstanding) >= frame_limit:
+                            sequence = None
+                        elif outstanding and outstanding_bytes + wire_size > MAX_IN_FLIGHT_BYTES:
+                            drain_window = True
+                            sequence = None
+                        else:
+                            last_sequence += 1
+                            sequence = last_sequence
+                            outstanding.append((sequence, wire_size, encoded_at))
+                            outstanding_bytes += wire_size
+                            encoder_sending = True
+                    if sequence is None:
+                        del payload
+                        encoder.close()
+                        with request_lock:
+                            resend_target_gen = max(resend_target_gen, item.submit_gen + 1)
+                            encoder_busy = False
+                            encoder_sending = False
+                            request_lock.notify_all()
+                        continue
+
+                    worker_phase = "发送桌面画面"
+                    send_wait_started = time.monotonic()
+                    while not stopped.is_set() and not _wait(conn, True, 0.2):
+                        if time.monotonic() - send_wait_started >= TRANSFER_IDLE:
+                            raise TimeoutError("发送缓冲区持续拥塞，等待发送空间超时。")
+                    send_space_wait_s = max(0.0, time.monotonic() - send_wait_started)
+                    if stopped.is_set():
+                        del payload
+                        with request_lock:
+                            encoder_busy = False
+                            encoder_sending = False
+                            request_lock.notify_all()
+                        break
+
+                    send_started = time.monotonic()
+                    packet = FRAME_HEADER.pack(sequence, item.width) + payload
+                    write_packet(conn, packet, MAX_FRAME + 1 + FRAME_HEADER.size, cancelled=stopped)
+                    finished = time.monotonic()
+                    send_s = max(0.0, finished - send_started)
+
+                    log_line = None
+                    with request_lock:
+                        last_sent_at = finished
+                        if item.submit_gen > last_sent_submit_gen:
+                            last_sent_submit_gen = item.submit_gen
+                        if item.config_gen > last_sent_config_gen:
+                            last_sent_config_gen = item.config_gen
+                        if (resend_target_gen and last_sent_submit_gen >= resend_target_gen
+                                and last_sent_config_gen >= config_gen):
+                            resend_target_gen = 0
+                        log_line = stats.record_frame(
+                            now=finished,
+                            payload_bytes=len(packet),
+                            fresh=item.captured.fresh,
+                            backend=item.captured.backend,
+                            tracks_freshness=item.captured.tracks_freshness,
+                            grab_s=item.captured.grab_s,
+                            convert_s=item.captured.convert_s,
+                            encode_s=encode_s,
+                            send_s=send_s,
+                            wait_s=item.wait_s + send_space_wait_s,
+                            seed=getattr(item.captured, "seed", False),
+                        )
+                        encoder_busy = False
+                        encoder_sending = False
+                        request_lock.notify_all()
+                    if log_line:
+                        print(log_line, flush=True)
+                    if finished - item.started_at >= 1.0 and item.captured.fresh:
+                        print("慢帧：截屏 %.2f 秒，转换 %.2f 秒，编码 %.2f 秒，发送 %.2f 秒，%d 字节。" %
+                              (item.captured.grab_s, item.captured.convert_s, encode_s, send_s, len(packet)),
+                              flush=True)
+                    del payload, packet, item
+                    worker_phase = "等待编码画面"
+            except Exception as error:
+                if not stopped.is_set():
+                    encoder_failures.append((worker_phase, error))
+            finally:
+                stopped.set()
+                with request_lock:
+                    encoder_busy = False
+                    encoder_sending = False
+                    if pending_slot is not None:
+                        _close_unencoded(pending_slot)
+                        pending_slot = None
+                    request_lock.notify_all()
+                _shutdown(conn)
+                encoder.close()
+
+        worker = threading.Thread(target=_encode_send_worker, name="desktop-encoder", daemon=True)
+        worker.start()
+        encoder_thread = worker
+        try:
+            while not stopped.is_set():
+                wait_started = time.monotonic()
+                with request_lock:
+                    while not stopped.is_set():
+                        frame_timer.set_rate(requested_frame_rate)
+                        frame_limit = _frame_limit()
+                        if not outstanding:
+                            drain_window = False
+                        in_flight = len(outstanding) + (1 if encoder_busy else 0)
+                        slot_blocks = pending_slot is not None and (
+                            not encoder_busy or encoder_sending or in_flight + 1 >= frame_limit
+                        )
+                        available = (
+                            streaming
+                            and not drain_window
+                            and not encoder_sending
+                            and in_flight < frame_limit
+                            and outstanding_bytes < MAX_IN_FLIGHT_BYTES
+                            and not slot_blocks
+                        )
+                        if available:
+                            now = time.monotonic()
+                            delay = next_capture - now
+                            # Each rejection or config change permits at most ONE immediate
+                            # capture bypass; once submitted, normal 30/60 pacing resumes.
+                            immediate_resend = submit_gen < resend_target_gen
+                            immediate_config = submit_gen > 0 and submitted_config_gen < config_gen
+                            if delay <= 0 or immediate_resend or immediate_config:
+                                width = requested_width
+                                frame_rate = requested_frame_rate
+                                snap_config_gen = config_gen
+                                busy_now = encoder_busy
+                                has_slot = pending_slot is not None
+                                sent_at_snap = last_sent_at
+                                urgent_snap = (
+                                    submit_gen == 0
+                                    or immediate_resend
+                                    or submitted_config_gen < config_gen
+                                )
+                                break
+                            request_lock.wait(min(0.2, delay))
+                        else:
+                            request_lock.wait(0.2)
+                if stopped.is_set():
+                    break
+                loop_wait_s = max(0.0, time.monotonic() - wait_started)
+                interval = 1.0 / frame_rate
+                now = time.monotonic()
+                heartbeat_due = sent_at_snap is not None and (now - sent_at_snap) >= STATIC_HEARTBEAT_INTERVAL
+                need_heartbeat = (not busy_now and not has_slot) and (urgent_snap or heartbeat_due)
+                timeout_ms = _dxgi_slice_timeout_ms(now, sent_at_snap, need_heartbeat)
+
+                phase = "采集桌面"
+                cap_t0 = time.monotonic()
+                captured = _capture_video_candidate(width, timeout_ms=timeout_ms, allow_repeat=need_heartbeat)
+                cap_t1 = time.monotonic()
+                if captured is None:
+                    with request_lock:
+                        stats.add_wait(loop_wait_s + max(0.0, cap_t1 - cap_t0))
+                    next_capture = 0.0
+                    continue
+
+                total_wait_s = loop_wait_s + captured.wait_s
+                pace_anchor = _pace_capture_anchor(cap_t0, captured.wait_s, cap_t1)
+                next_capture = _next_capture_deadline(next_capture, pace_anchor, interval)
+                with request_lock:
+                    if stopped.is_set():
+                        if hasattr(captured.frame, "close") and not hasattr(captured.frame, "planes"):
+                            with suppress(Exception):
+                                captured.frame.close()
+                        break
+                    submit_gen += 1
+                    if snap_config_gen > submitted_config_gen:
+                        submitted_config_gen = snap_config_gen
+                    item = _PendingVideoFrame(
+                        captured=captured,
+                        width=width,
+                        frame_rate=frame_rate,
+                        started_at=cap_t0,
+                        wait_s=total_wait_s,
+                        config_gen=snap_config_gen,
+                        submit_gen=submit_gen,
+                    )
+                    if pending_slot is not None:
+                        _close_unencoded(pending_slot)
+                        stats.add_dropped_unencoded(pending_slot.wait_s)
+                    pending_slot = item
+                    request_lock.notify_all()
+                phase = "等待画面请求"
+        except BaseException:
+            if not stopped.is_set():
+                capture_failed = True
+            raise
+        finally:
+            # Cancel & unblock any congested socket write before joining encoder_thread.
+            stopped.set()
+            with request_lock:
+                capture_done = True
+                request_lock.notify_all()
+            _shutdown(conn)
+            encoder_thread.join()
+            encoder_thread = None
+
     try:
         while not stopped.is_set():
+            wait_started = time.monotonic()
             if version >= 4:
                 with request_lock:
                     while not stopped.is_set():
                         frame_timer.set_rate(requested_frame_rate if video else 30)
                         frame_limit = _frame_limit()
+                        if not outstanding:
+                            drain_window = False
                         available = (streaming and len(outstanding) < frame_limit
                                      and outstanding_bytes < MAX_IN_FLIGHT_BYTES
                                      and (not drain_window or not outstanding))
                         delay = next_capture - time.monotonic()
-                        if available and delay <= 0:
+                        immediate_resend = video and (submit_gen < resend_target_gen)
+                        immediate_config = (
+                            video and submit_gen > 0 and submitted_config_gen < config_gen
+                        )
+                        if available and (delay <= 0 or immediate_resend or immediate_config):
                             break
                         request_lock.wait(min(0.2, delay) if available and delay > 0 else 0.2)
                 if stopped.is_set():
                     break
                 # Do not capture ahead while the previous write is stalled or
                 # the socket has no send space. Input has its own reader.
-                wait_started = time.monotonic()
+                send_wait_started = time.monotonic()
                 while not stopped.is_set() and not _wait(conn, True, 0.2):
-                    if time.monotonic() - wait_started >= TRANSFER_IDLE:
+                    if time.monotonic() - send_wait_started >= TRANSFER_IDLE:
                         raise TimeoutError("发送缓冲区持续拥塞，等待发送空间超时。")
                 with request_lock:
                     width = requested_width
                     frame_rate = requested_frame_rate
+                    snap_config_gen = config_gen
                     bitrate = rate_control.bitrate
                     if not outstanding:
                         drain_window = False
+                    sent_at_snap = last_sent_at
+                    urgent_snap = (
+                        submit_gen == 0
+                        or submit_gen < resend_target_gen
+                        or submitted_config_gen < config_gen
+                    )
             else:
                 if not requested.wait(0.2):
                     continue
@@ -438,8 +902,12 @@ def serve_stream(conn, desktop, *, version=4):
                     requested.clear()
                     width = requested_width
                     frame_rate = requested_frame_rate
+                    snap_config_gen = config_gen
+                    sent_at_snap = last_sent_at
+                    urgent_snap = False
             if stopped.is_set():
                 break
+            loop_wait_s = max(0.0, time.monotonic() - wait_started)
             if version >= 5 and not codec_selected:
                 if requested_codec == "h264":
                     from remotedesk.network.video import VideoEncoder, encoder_available
@@ -450,6 +918,9 @@ def serve_stream(conn, desktop, *, version=4):
                 codec_selected = True
                 print(f"画面传输：H.264 4:4:4，最高 {frame_rate} 帧/秒，保留所选分辨率。" if video else
                       "画面传输：图片兼容模式，最高 10 帧/秒。", flush=True)
+                if video and _pipeline_enabled(desktop, pipeline):
+                    _run_video_pipeline()
+                    break
             if video:
                 encoder.set_frame_rate(frame_rate)
                 encoder.set_bitrate(bitrate)
@@ -461,21 +932,72 @@ def serve_stream(conn, desktop, *, version=4):
             phase = "采集桌面"
             started = time.monotonic()
             interval = 1 / frame_rate if video else FRAME_INTERVAL
-            next_capture = _next_capture_deadline(next_capture, started, interval)
-            if video and callable(getattr(desktop, "capture_video_frame", None)):
+            grab_s = convert_s = capture_wait_s = 0.0
+            fresh = True
+            seed_frame = False
+            backend_name = getattr(desktop, "capture_backend", "") or ""
+            tracks_freshness = False
+            current_submit_gen = 0
+            if video and callable(getattr(desktop, "capture_video", None)):
+                heartbeat_due = sent_at_snap is not None and (started - sent_at_snap) >= STATIC_HEARTBEAT_INTERVAL
+                need_heartbeat = urgent_snap or heartbeat_due
+                timeout_ms = _dxgi_slice_timeout_ms(started, sent_at_snap, need_heartbeat)
+                captured_info = desktop.capture_video(
+                    max_width=width, timeout_ms=timeout_ms, allow_repeat=need_heartbeat
+                )
+                captured = time.monotonic()
+                if captured_info is None:
+                    stats.add_wait(loop_wait_s + max(0.0, captured - started))
+                    next_capture = 0.0
+                    continue
+                with request_lock:
+                    submit_gen += 1
+                    current_submit_gen = submit_gen
+                    if snap_config_gen > submitted_config_gen:
+                        submitted_config_gen = snap_config_gen
+                grab_s = captured_info.grab_s
+                convert_s = captured_info.convert_s
+                capture_wait_s = captured_info.wait_s
+                fresh = captured_info.fresh
+                seed_frame = getattr(captured_info, "seed", False)
+                backend_name = captured_info.backend
+                tracks_freshness = captured_info.tracks_freshness
+                pace_anchor = _pace_capture_anchor(started, capture_wait_s, captured)
+                next_capture = _next_capture_deadline(next_capture, pace_anchor, interval)
+                payload = encoder.encode_frame(captured_info.frame)
+                del captured_info
+            elif video and callable(getattr(desktop, "capture_video_frame", None)):
+                next_capture = _next_capture_deadline(next_capture, started, interval)
                 frame = desktop.capture_video_frame(max_width=width)
                 captured = time.monotonic()
+                with request_lock:
+                    submit_gen += 1
+                    current_submit_gen = submit_gen
+                    if snap_config_gen > submitted_config_gen:
+                        submitted_config_gen = snap_config_gen
+                grab_s = max(0.0, captured - started)
                 payload = encoder.encode_frame(frame)
                 del frame
             elif encoder is not None:
+                next_capture = _next_capture_deadline(next_capture, started, interval)
                 with desktop.capture_image(max_width=width) as frame:
                     captured = time.monotonic()
+                    if video:
+                        with request_lock:
+                            submit_gen += 1
+                            current_submit_gen = submit_gen
+                            if snap_config_gen > submitted_config_gen:
+                                submitted_config_gen = snap_config_gen
+                    grab_s = max(0.0, captured - started)
                     payload = encoder.encode(frame)
             else:
+                next_capture = _next_capture_deadline(next_capture, started, interval)
                 frame = desktop.frame()
                 payload = b"U" if frame == previous else b"J" + frame
                 captured = time.monotonic()
+                grab_s = max(0.0, captured - started)
             encoded = time.monotonic()
+            encode_s = max(0.0, encoded - captured)
             if version >= 4:
                 wire_size = 4 + FRAME_HEADER.size + len(payload)
                 with request_lock:
@@ -500,38 +1022,67 @@ def serve_stream(conn, desktop, *, version=4):
                     # reset its unsent delta base before the next fresh capture.
                     del payload
                     encoder.close()
+                    if video and current_submit_gen > 0:
+                        with request_lock:
+                            resend_target_gen = max(resend_target_gen, current_submit_gen + 1)
                     continue
                 payload = FRAME_HEADER.pack(sequence, width) + payload
             phase = "发送桌面画面"
             write_packet(conn, payload, MAX_FRAME + 1 + (FRAME_HEADER.size if version >= 4 else 0),
                          cancelled=stopped)
             finished = time.monotonic()
-            report_frames += 1
-            report_bytes += len(payload)
-            report_capture += captured - started
-            report_encode += encoded - captured
-            report_send += finished - encoded
-            elapsed = finished - report_at
-            if version >= 5 and elapsed >= 5:
-                print("画面统计：%.1f 帧/秒，%.2f Mbps，采集转换 %.1f ms/帧，编码 %.1f ms/帧，发送 %.1f ms/帧。" %
-                      (report_frames / elapsed, report_bytes * 8 / elapsed / 1_000_000,
-                       report_capture * 1000 / report_frames, report_encode * 1000 / report_frames,
-                       report_send * 1000 / report_frames), flush=True)
-                report_at, report_frames, report_bytes = finished, 0, 0
-                report_capture = report_encode = report_send = 0.0
+            send_s = max(0.0, finished - encoded)
+            if version >= 5:
+                with request_lock:
+                    last_sent_at = finished
+                    if current_submit_gen > last_sent_submit_gen:
+                        last_sent_submit_gen = current_submit_gen
+                    if snap_config_gen > last_sent_config_gen:
+                        last_sent_config_gen = snap_config_gen
+                    if (resend_target_gen and last_sent_submit_gen >= resend_target_gen
+                            and last_sent_config_gen >= config_gen):
+                        resend_target_gen = 0
+                    log_line = stats.record_frame(
+                        now=finished,
+                        payload_bytes=len(payload),
+                        fresh=fresh,
+                        backend=backend_name,
+                        tracks_freshness=tracks_freshness,
+                        grab_s=grab_s,
+                        convert_s=convert_s,
+                        encode_s=encode_s,
+                        send_s=send_s,
+                        wait_s=loop_wait_s + capture_wait_s,
+                        seed=seed_frame,
+                    )
+                if log_line:
+                    print(log_line, flush=True)
             if version < 3 and hasattr(desktop, "frame_transmitted"):
                 desktop.frame_transmitted(payload != b"U")
-            if finished - started >= 1:
-                print("慢帧：采集 %.2f 秒，发送 %.2f 秒，%d 字节。" %
-                      (encoded - started, finished - encoded, len(payload)), flush=True)
+            if finished - started >= 1 and fresh:
+                print("慢帧：截屏 %.2f 秒，转换 %.2f 秒，编码 %.2f 秒，发送 %.2f 秒，%d 字节。" %
+                      (grab_s, convert_s, encode_s, send_s, len(payload)), flush=True)
             if encoder is None:
                 previous = frame
             del payload
             phase = "等待画面请求"
+        if encoder_failures:
+            fail_phase, fail_error = encoder_failures[0]
+            if isinstance(fail_error, (OSError, EOFError)):
+                raise type(fail_error)(f"{fail_phase}失败：{fail_error}") from fail_error
+            raise RuntimeError(f"{fail_phase}失败：{fail_error}") from fail_error
     except (OSError, EOFError) as error:
+        if capture_failed:
+            raise type(error)(f"{phase}失败：{error}") from error
+        if encoder_failures:
+            raise
         if not stopped.is_set():
             raise type(error)(f"{phase}失败：{error}") from error
     except Exception as error:
+        if capture_failed:
+            raise RuntimeError(f"{phase}失败：{error}") from error
+        if encoder_failures:
+            raise
         raise RuntimeError(f"{phase}失败：{error}") from error
     finally:
         frame_timer.close()
@@ -539,6 +1090,8 @@ def serve_stream(conn, desktop, *, version=4):
         with request_lock:
             request_lock.notify_all()
         _shutdown(conn)
+        if encoder_thread is not None:
+            encoder_thread.join()
         # Never let a replacement desktop overlap a reader still applying input.
         reader.join()
         if encoder is not None:

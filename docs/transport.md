@@ -1,3 +1,41 @@
+## Windows DXGI 采集加速与实机测速方法
+
+Windows 共享端优先使用零额外依赖的 `ctypes` DXGI Desktop Duplication（`remotedesk/host/dxgi.py`）采集主屏，并将 staging 纹理像素直接 `memmove` 到 `av.VideoFrame` 再送入 FFmpeg `yuv444p` 缩放色转；视频模式（v5/v6）启用有界最新帧单槽流水线（capture+convert 与 encode+send 重叠，仅可覆盖未编码的旧帧，绝不积压队列或丢弃已编码参考帧）。
+
+- **安全禁用与自动回退**：旋转显示器、不受支持的像素格式、缺少 DXGI/D3D11 接口或会话限制会自动回退到 MSS（GDI）；显示模式切换 / UAC 触发 `DXGI_ERROR_ACCESS_LOST` 时自动释放旧 COM 资源、重建 DXGI 并原子更新主屏坐标，重建失败则自动回退 MSS 并在冷却期后尝试恢复。设置环境变量 `REMOTEDESK_CAPTURE_BACKEND=mss` 可彻底禁用 DXGI，`REMOTEDESK_PIPELINE=0` 可关闭采集/编码重叠流水线。
+- **静止画面心跳与防虚报**：DXGI 在桌面静止时等待 `DXGI_ERROR_WAIT_TIMEOUT`，不以 60 fps 重复编码静止画面；每隔 0.5 秒（远低于查看器 2 秒延迟判停阈值）复用缓存帧发送一次心跳帧，保持连接与输入响应。共享端 5 秒日志拆分 `截屏` / `复制缩放色转` / `编码` / `发送` / `等待` 耗时，并在 DXGI 下区分 `新画面` 帧率与 `重复` 心跳计数。
+
+### Windows 实机可复现测速步骤
+
+在 Windows 真机（1920×1200 主屏）上运行以下对照。源码环境使用 `.\.venv\Scripts\python.exe`；**注意离线安装包默认不含 `tools\benchmark_capture.py`**，如在已安装目录运行，需从本仓库复制 `tools\benchmark_capture.py`，并用 `<安装目录>\runtime\python.exe`（设置 `PYTHONPATH=<安装目录>`）执行。
+
+为避免全帧哈希拖慢编码线程吞吐，测速区分为**纯吞吐测试**（默认关闭像素哈希）与**像素真实性校验**（`--verify-pixels`，仅哈希有效像素区、排除行对齐 padding，并单独输出 `fingerprint` 耗时）：
+
+```powershell
+# 1. 纯吞吐测试（持续变化画面，例如播放 60fps 滚动/网页动画/持续拖动窗口）：
+.\.venv\Scripts\python.exe tools\benchmark_capture.py --backend dxgi --fps 60 --width 1920 --seconds 10 --output dxgi-active-60.json
+.\.venv\Scripts\python.exe tools\benchmark_capture.py --backend dxgi --fps 30 --width 1920 --seconds 10 --output dxgi-active-30.json
+.\.venv\Scripts\python.exe tools\benchmark_capture.py --backend mss  --fps 60 --width 1920 --seconds 10 --output mss-active-60.json
+
+# 2. 像素真实性/防重复虚报校验（尤其用于 MSS 对比与静止桌面核验）：
+.\.venv\Scripts\python.exe tools\benchmark_capture.py --backend dxgi --fps 60 --width 1920 --seconds 10 --verify-pixels --output dxgi-verify-60.json
+.\.venv\Scripts\python.exe tools\benchmark_capture.py --backend mss  --fps 60 --width 1920 --seconds 10 --verify-pixels --output mss-verify-60.json
+
+# 3. 完全静止桌面（不移动鼠标/窗口；若纯 DXGI 模式静止等待首帧超时，可改用 auto 模式触发单帧种子，或先移动一下画面）：
+.\.venv\Scripts\python.exe tools\benchmark_capture.py --backend auto --fps 60 --width 1920 --seconds 10 --verify-pixels --output dxgi-static-60.json
+
+# 4. 串联 vs 流水线对照（排查采集/编码重叠收益）：
+.\.venv\Scripts\python.exe tools\benchmark_capture.py --backend dxgi --fps 60 --width 1920 --seconds 10 --serial --output dxgi-serial-60.json
+```
+
+核验字段说明（结果 JSON 含 `"synthetic": false` 与实际平台信息）：
+- `freshness_source` 与 `real_new_fps` / `repeat_frames`：DXGI 纯吞吐下依据系统 `LastPresentTime != 0`（`dxgi_present_time`）；MSS 未加 `--verify-pixels` 时标记为 `unverified_poll` 且 `real_new_fps` 为 `null`（绝不虚报轮询帧为新画面）；启用 `--verify-pixels` 后按有效像素哈希进一步核验（`dxgi+pixel_hash` / `pixel_hash`）。`seed_frames` 单独记录 `auto` 模式下的首帧 MSS 种子，不混入 DXGI `grab`/`convert` 耗时统计。
+- `grab.p95_ms`、`convert.p95_ms`、`encode.p95_ms`、`wait.p95_ms`（及启用校验时的 `fingerprint.p95_ms`）：分阶段均值、P50、P95、最大值。
+- `new_frame_interval.p95_ms` 与 `emitted_frame_interval.p95_ms`：真实新画面帧间隔 P95（60 fps 目标接近 16.7–20 ms，30 fps 目标接近 33.3–38 ms）。
+- 联机直连验收：Windows 启动共享、Mac 直连（4–7 ms），分别在 60/30 帧热切换、1920/1280 切换、静止 10 秒后立即点击打字、快速拖动窗口、切换 Windows 分辨率/DPI 及关闭重连下，对照查看器状态栏帧率与共享端 5 秒 `画面统计` 日志。
+
+---
+
 ## 共享端快速拖动测试（预览版）
 
 在 `de9c2de` 基础上，x264 改用 UMH 运动估计，搜索范围设置为 96。快速拖动时，文字可能在两帧之间移动几十个像素。扩大搜索范围能让编码器复用上一帧里的文字块，减少重新编码细节占用的带宽。保留 1–8 Mbps 自适应范围、4:4:4、原有帧率时基和协议。已安装 Mac Build 16 的控制端只需更新对应共享端。

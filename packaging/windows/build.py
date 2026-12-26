@@ -17,7 +17,7 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 PROJECT = HERE.parent.parent
-VERSION = "0.1.8"
+VERSION = "0.1.9"
 WORK = HERE / ".build"
 CACHE = HERE / ".cache"
 PAYLOAD = WORK / "payload"
@@ -198,6 +198,7 @@ def validate_codec_closure(native):
 def validate_payload():
     required = [
         "remote_desktop.py", "remotedesk/ui/panel.py", "remotedesk/host/desktop.py",
+        "remotedesk/host/dxgi.py",
         "runtime/python.exe", "runtime/pythonw.exe", "runtime/python312.dll",
         "runtime/vcruntime140.dll", "runtime/vcruntime140_1.dll",
         "runtime/DLLs/_tkinter.pyd", "runtime/DLLs/tcl86t.dll", "runtime/DLLs/tk86t.dll",
